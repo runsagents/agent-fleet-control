@@ -1,41 +1,26 @@
-**Production stakes:** use `agent-fleet-control` as a coordination guardrail, not as a substitute for code review, CI, access control, or a human merge owner.
-For experiments, the same workflow is intentionally lightweight; for production changes, require independent review and trusted verification in addition to the local receipt.
+# Agent Fleet Control
 
-# agent-fleet-control
+**Two coding agents, one repository. Which commit actually passed the tests?**
 
-| | |
-|---|---|
-| **Problem** | Concurrent agents in one checkout can overwrite each other and invalidate the state they verified |
-| **Theory** | [Worktree isolation](https://code.claude.com/docs/en/worktrees) gives concurrent writers separate working copies |
-| **This tool** | A local CLI assigns territory and worktrees then binds verification evidence and receipts to commits |
+I built this command-line tool to give each agent a separate Git working copy and a clear list of files to work on. It records which commit passed the checks so a reviewer can tell if the code has changed since then.
 
-```mermaid
-flowchart LR
-  A[Task contract] --> B[Territory collision check]
-  B --> C[One worktree per writer]
-  C --> D[Clean commit verification]
-  D --> E[Immutable evidence]
-  E --> F[Review receipt]
-  F --> G[Human merge owner]
+## A payments example
+
+An agent takes the payments API while another works on the ledger. A third tries to edit the entire payments service.
+
+| Assignment | Requested path | Result |
+| --- | --- | --- |
+| API validation | `services/payments/api` | Accepted |
+| Ledger rounding | `services/payments/ledger` | Accepted |
+| Service refactor | `services/payments` | Refused because it overlaps both assignments |
+
+Run the tests from the project root with Bash, Git and npm. The tests create temporary repositories. The [fixture](fixtures/setup-synthetic-repo.sh) contains synthetic payment modules.
+
+```sh
+npm test
 ```
 
-
-Multiple coding agents need separate worktrees, explicit territory, and receipts. This dependency-free CLI turns those constraints into local, inspectable artifacts without ever pushing or merging.
-
-## The two-agent overwrite incident
-
-The incident pattern is ordinary: one agent edits payment validation while a second agent refactors the same service in the same checkout. The first agent verifies against files that the second agent has already changed. Then one of them rewrites or discards the other's edits while trying to get back to a clean tree. Both agents can honestly report that their own task passed, yet the final diff no longer represents either verified state.
-
-This is a generic failure scenario, not a claim about a named company or a single documented outage. The lesson is concrete: a shared conversation does not isolate writes, path ownership must be declared before work starts, and verification evidence must name the exact commit it covers.
-
-## Fleet invariants
-
-1. **One writer per worktree.** A writing agent gets its own branch and checkout.
-2. **Explicit territory.** Every task contract lists repository-relative paths. Equal, parent, and child scopes collide.
-3. **Verification before receipt.** A receipt requires exit-zero evidence for the worktree's current commit.
-4. **Never merge unattended.** `agent-fleet` creates branches, worktrees, contracts, evidence, and receipts. It never commits, pushes, or merges.
-
-Path ownership is coordination metadata. It does not prevent a process from writing outside its territory; the agent host or OS sandbox must enforce that separately.
+This is a coordination tool. It checks declared paths when you assign work. It cannot stop a process from writing to other paths. A person reviews the changes and decides what to merge.
 
 ## Quickstart: two agents
 
@@ -43,7 +28,9 @@ Requirements are Bash, Git, and a repository with at least one commit. From the 
 
 ```sh
 git clone https://github.com/runsagents/agent-fleet-control.git /tmp/agent-fleet-control
+mkdir -p "$HOME/.local/bin"
 install -m 0755 /tmp/agent-fleet-control/bin/agent-fleet "$HOME/.local/bin/agent-fleet"
+export PATH="$HOME/.local/bin:$PATH"
 
 agent-fleet new api-agent "Harden payment validation" \
   --path services/payments/api \
@@ -112,8 +99,7 @@ Example output:
 ```text
 Running verification for api-agent at 4a7c2d5...
 Command: ./scripts/test-payments-api.sh
-18 tests passed
-Verification passed (exit 0). Evidence: /repo/.agent-fleet/contracts/api-agent/verification.log
+Verification passed (exit 0). Evidence: /repo/.agent-fleet/contracts/api-agent/evidence/<attempt>/verification.log
 ```
 
 The evidence bundle captures the command's combined stdout/stderr, exit code, start and finish timestamps, branch, commit SHA, and a Git object digest of the output. Each attempt gets a distinct read-only evidence directory. Verification refuses a dirty or untracked worktree and fails with exit 125 if the command changes `HEAD`, switches branches, or leaves the tree dirty. A command that fails without violating those integrity checks returns its own non-zero exit code and remains available for diagnosis.
@@ -138,32 +124,24 @@ The uniquely named receipt includes the full commit SHA, asserted reviewer ident
 
 Reviewer identity is recorded text, not cryptographic authentication. A human merge owner must validate the reviewer and choose whether and how to integrate the branch.
 
-## Collision demo on the synthetic repository
+## Try the conflict yourself
 
-The fixture is explicitly synthetic: it contains three fake payment modules and no real payment logic, customer data, or credentials.
+Run this from the root of the cloned repository. The script creates a separate temporary repository with synthetic payment modules.
 
 ```sh
-repo=$(fixtures/setup-synthetic-repo.sh /tmp/synthetic-payments)
+fleet="$PWD/bin/agent-fleet"
+repo="$(fixtures/setup-synthetic-repo.sh)"
 cd "$repo"
 
-/path/to/agent-fleet new api-agent "Synthetic API change" \
-  --path services/payments/api \
-  --acceptance "Synthetic checks pass" \
-  --verify "./test.sh"
-
-/path/to/agent-fleet new service-agent "Synthetic service change" \
-  --path services/payments \
-  --acceptance "Synthetic checks pass" \
-  --verify "./test.sh"
+"$fleet" new api-agent "Check payment requests" \
+  --path services/payments/api --acceptance "API checks pass" --verify "./test.sh"
+"$fleet" new ledger-agent "Check ledger rounding" \
+  --path services/payments/ledger --acceptance "Ledger checks pass" --verify "./test.sh"
+"$fleet" new service-agent "Refactor payments" \
+  --path services/payments --acceptance "All checks pass" --verify "./test.sh"
 ```
 
-The second command refuses the parent/child collision:
-
-```text
-error: territory collision: 'services/payments' overlaps 'services/payments/api' owned by 'api-agent'; use --override only with explicit human approval
-```
-
-For a deliberate collision exercise, repeat the second command with `--override`. The worktree is created and the contract records `collision_override: true`.
+The third command exits with an error. The service includes paths that other agents already own. The first two agents can keep working.
 
 ## Failure recovery
 
@@ -217,9 +195,3 @@ Run the complete suite with `npm test`, or run `bash tests/writer-isolation.sh` 
 [Superpowers](https://github.com/obra/superpowers), particularly its [`using-git-worktrees` workflow](https://github.com/obra/superpowers/blob/main/skills/using-git-worktrees/SKILL.md), receives concept credit for treating worktrees as isolated agent workspaces and verifying before integration. [Peter Steinberger's `agent-scripts`](https://github.com/steipete/agent-scripts) influenced the preference for small, portable, repository-local script ecosystems and operational guardrails.
 
 This project is a clean-room implementation from its behavior specification. All scripts, schemas, tests, templates, and prose are original; no source code or prose was copied from either prior-art project. See [`ATTRIBUTION.md`](ATTRIBUTION.md) for authors, licenses, exact references, and provenance.
-
-Multiple agents do not need a group chat. They need separate worktrees, explicit territory and a receipt before anything merges.
-
-## Terminology & prior art
-This pattern is known in the field as [worktree isolation](https://code.claude.com/docs/en/worktrees), related to the [principle of least privilege](https://csrc.nist.gov/glossary/term/least_privilege).
-This implementation adds one worktree per writer, bounded task contracts, and evidence-backed merge receipts.
